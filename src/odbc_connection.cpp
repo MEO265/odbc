@@ -2,13 +2,6 @@
 #include "odbc_result.h"
 #include "utils.h"
 
-#ifndef SQL_COPT_SS_TRANSLATE
-#define SQL_COPT_SS_TRANSLATE 1220
-#endif
-#ifndef SQL_XL_OFF
-#define SQL_XL_OFF 0L
-#endif
-
 namespace odbc {
 
 namespace {
@@ -135,18 +128,6 @@ bool odbc_connection::get_data_any_order() const {
   // Some drivers (e.g. FreeTDS) incorrectly report SQL_GETDATA_EXTENSIONS.
   // The Microsoft driver requires SQLGetData calls in column order.
   return !msodbcsql_;
-}
-
-bool odbc_connection::needs_unicode_parameters() const {
-  if (!msodbcsql_)
-    return false;
-
-  // Query the effective AutoTranslate setting, including DSN defaults.
-  SQLUINTEGER translate = 0;
-  auto rc = SQLGetConnectAttr(
-      c_->native_dbc_handle(), SQL_COPT_SS_TRANSLATE,
-      &translate, sizeof(translate), nullptr);
-  return SQL_SUCCEEDED(rc) && translate == SQL_XL_OFF;
 }
 
 cctz::time_zone odbc_connection::timezone() const { return timezone_; }
