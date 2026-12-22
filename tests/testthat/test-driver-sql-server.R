@@ -37,7 +37,8 @@ test_that("SQLServer", {
     "data_64_bit_lossless", # Test does not explicitly set 64 bit columns
     "data_date.*", # Date not a builtin function name
     "data_raw.*", # cast(1 bytea) is not valid `cannot cast type integer to bytea`
-    "^data_time$", "^data_time_.*", # time objects not supported
+    "^data_time$",
+    "^data_time_.*", # time objects not supported
     "^data_timestamp.*", # syntax not supported
     NULL
   ))
@@ -120,6 +121,167 @@ test_that("works with schemas (#197)", {
   expect_false("testSchema" %in% res)
 })
 
+test_that("can enumerate stored procedures", {
+  con <- test_con("SQLSERVER")
+  proc <- "odbc_test_proc"
+  dbExecute(con, paste0("DROP PROCEDURE IF EXISTS dbo.", proc))
+  dbExecute(
+    con,
+    paste0(
+      "CREATE PROCEDURE dbo.",
+      proc,
+      " @x int AS SELECT @x AS val"
+    )
+  )
+  on.exit(dbExecute(con, paste0("DROP PROCEDURE IF EXISTS dbo.", proc)))
+
+  procs <- odbcConnectionProcedures(con, paste0(proc, "%"), schema_name = "dbo")
+  expect_s3_class(procs, "data.frame")
+  expect_true(proc %in% procs$procedure_name)
+  expect_false(any(grepl(";", procs$procedure_name)))
+
+  objs <- odbcListObjects(con, catalog = "master", schema = "dbo")
+  expect_true(proc %in% objs$name[objs$type == "procedure"])
+
+  tbls <- odbcListObjects(
+    con,
+    catalog = "master",
+    schema = "dbo",
+    type = "table"
+  )
+  expect_false(any(tbls$type == "procedure"))
+})
+
+test_that("can enumerate stored procedure parameters", {
+  con <- test_con("SQLSERVER")
+  proc <- "odbc_param_proc"
+  dbExecute(con, paste0("DROP PROCEDURE IF EXISTS dbo.", proc))
+  dbExecute(
+    con,
+    paste0(
+      "CREATE PROCEDURE dbo.",
+      proc,
+      " @x int, @label varchar(50), @y int OUTPUT AS SET @y = @x"
+    )
+  )
+  on.exit(dbExecute(con, paste0("DROP PROCEDURE IF EXISTS dbo.", proc)))
+
+  params <- odbcConnectionProcedureColumns(con, proc, schema_name = "dbo")
+  expect_s3_class(params, "data.frame")
+  expect_true(all(c("@x", "@label", "@y") %in% params$column_name))
+  expect_true(is.numeric(params$ordinal_position))
+
+  flds <- odbcListColumns(
+    con,
+    procedure = proc,
+    schema = "dbo",
+    catalog = "master"
+  )
+  expect_named(flds, c("name", "type"))
+  expect_true("@x" %in% flds$name)
+  expect_match(flds$type[flds$name == "@x"], "(in)", fixed = TRUE)
+  # SQL Server reports OUTPUT parameters as inout
+  expect_match(flds$type[flds$name == "@y"], "(inout)", fixed = TRUE)
+})
+
+test_that("procedure and parameter names support Latin-1 search patterns", {
+  con <- test_con("SQLSERVER")
+  proc <- "odbcGr\u00fcn"
+  param <- "@gr\u00f6sse"
+  dbExecute(
+    con,
+    paste0(
+      "CREATE PROCEDURE dbo.[",
+      proc,
+      "] ",
+      param,
+      " int AS SELECT ",
+      param
+    )
+  )
+  on.exit(dbExecute(con, paste0("DROP PROCEDURE dbo.[", proc, "]")))
+
+  pattern <- iconv(paste0(proc, "%"), "UTF-8", "latin1")
+  procs <- odbcConnectionProcedures(con, pattern, schema_name = "dbo")
+  expect_in(proc, procs$procedure_name)
+
+  params <- odbcConnectionProcedureColumns(
+    con,
+    iconv(proc, "UTF-8", "latin1"),
+    schema_name = "dbo",
+    column_name = iconv(param, "UTF-8", "latin1")
+  )
+  expect_identical(params$column_name, param)
+  expect_identical(Encoding(params$column_name), "UTF-8")
+})
+
+test_that("functions are listed separately from stored procedures", {
+  con <- test_con("SQLSERVER")
+  proc <- "odbc_kind_proc"
+  fn <- "odbc_kind_fn"
+  dbExecute(con, paste0("DROP PROCEDURE IF EXISTS dbo.", proc))
+  dbExecute(con, paste0("DROP FUNCTION IF EXISTS dbo.", fn))
+  dbExecute(con, paste0("CREATE PROCEDURE dbo.", proc, " AS SELECT 1 AS x"))
+  dbExecute(
+    con,
+    paste0(
+      "CREATE FUNCTION dbo.",
+      fn,
+      " (@x int) RETURNS int AS BEGIN RETURN @x END"
+    )
+  )
+  on.exit({
+    dbExecute(con, paste0("DROP PROCEDURE IF EXISTS dbo.", proc))
+    dbExecute(con, paste0("DROP FUNCTION IF EXISTS dbo.", fn))
+  })
+
+  objs <- odbcListObjects(con, catalog = "master", schema = "dbo")
+  expect_equal(objs$type[objs$name == proc], "procedure")
+  expect_equal(objs$type[objs$name == fn], "function")
+
+  fns <- odbcListObjects(
+    con,
+    catalog = "master",
+    schema = "dbo",
+    type = "function"
+  )
+  expect_in(fn, fns$name)
+  expect_equal(unique(fns$type), "function")
+
+  flds <- odbcListColumns(
+    con,
+    `function` = fn,
+    schema = "dbo",
+    catalog = "master"
+  )
+  expect_equal(flds$type[flds$name == "@x"], "int (in)")
+})
+
+test_that("can enumerate table-valued function parameters", {
+  con <- test_con("SQLSERVER")
+  fn <- "odbc_tvf_param_fn"
+  dbExecute(con, paste0("DROP FUNCTION IF EXISTS dbo.", fn))
+  dbExecute(
+    con,
+    paste0(
+      "CREATE FUNCTION dbo.",
+      fn,
+      " (@x int) RETURNS TABLE AS RETURN (SELECT @x AS x)"
+    )
+  )
+  on.exit(dbExecute(con, paste0("DROP FUNCTION IF EXISTS dbo.", fn)))
+
+  # SQL Server reports a NULL DATA_TYPE for the table return value.
+  flds <- odbcListColumns(
+    con,
+    procedure = fn,
+    schema = "dbo",
+    catalog = "master"
+  )
+  expect_equal(flds$name, c("@TABLE_RETURN_VALUE", "@x"))
+  expect_equal(flds$type, c("table (result)", "int (in)"))
+})
+
 test_that("works with dbAppendTable (#215)", {
   con <- test_con("SQLSERVER")
 
@@ -156,8 +318,7 @@ test_that("blobs can be retrieved out of order", {
     c1 = 1,
     c2 = "this is varchar max",
     c3 = 11,
-    c4 = "this is text",
-    stringsAsFactors = FALSE
+    c4 = "this is text"
   )
   tbl <- local_table(con, "test_out_of_order_blob", values)
 
@@ -165,11 +326,50 @@ test_that("blobs can be retrieved out of order", {
   expect_equal(received, values)
 
   # Also test retrival using a prepared statement
-  received2 <- dbGetQuery(con,
+  received2 <- dbGetQuery(
+    con,
     paste0("SELECT * FROM ", tbl, "  WHERE c1 = ?"),
     params = list(1L)
   )
   expect_equal(received2, values)
+})
+
+test_that("XML is read in full, including NULLs and following columns", {
+  con <- test_con("SQLSERVER")
+  res <- dbGetQuery(
+    con,
+    paste(
+      "SELECT CAST(doc AS XML) AS doc, id FROM (VALUES",
+      "(1, N'<x>' + REPLICATE(N'a', 73) + N'</x>'),",
+      "(2, N'<x>' + REPLICATE(N'\u00fc', 1200) + N'</x>'),",
+      "(3, NULL)) AS t(id, doc) ORDER BY id"
+    )
+  )
+  expect_identical(
+    res$doc,
+    c(
+      paste0("<x>", strrep("a", 73), "</x>"),
+      paste0("<x>", strrep("\u00fc", 1200), "</x>"),
+      NA_character_
+    )
+  )
+  expect_identical(res$id, 1:3)
+})
+
+test_that("XML is read in full after advancing to the next result set", {
+  con <- test_con("SQLSERVER")
+  res <- dbSendQuery(
+    con,
+    paste(
+      "SELECT CAST(N'<x>first</x>' AS XML) AS doc;",
+      "SELECT CAST(N'<x>' + REPLICATE(N'b', 1100) + N'</x>' AS XML) AS doc"
+    ),
+    immediate = TRUE
+  )
+  on.exit(dbClearResult(res))
+
+  expect_identical(dbFetch(res, n = 1)$doc, "<x>first</x>")
+  expect_identical(dbFetch(res)$doc, paste0("<x>", strrep("b", 1100), "</x>"))
 })
 
 test_that("can bind NA values", {
@@ -183,14 +383,35 @@ test_that("can bind NA values", {
     c3 = c(1.0, NA_real_),
     c4 = c(TRUE, NA),
     c5 = c(Sys.Date(), NA),
-    c6 = c(Sys.time(), NA),
-    stringsAsFactors = FALSE
+    c6 = c(Sys.time(), NA)
   )
   tbl <- local_table(con, "test_na", values)
 
   received <- DBI::dbReadTable(con, tbl)
   expect_equal(values[-6], received[-6])
   expect_equal(as.double(values[[6]]), as.double(received[[6]]))
+})
+
+test_that("dbBind preserves mixed encodings, empty strings and NULLs across batches", {
+  con <- test_con("SQLSERVER")
+  dbExecute(con, "CREATE TABLE dbo.odbc_bound_text (id int, txt nvarchar(200))")
+  on.exit(dbExecute(con, "DROP TABLE dbo.odbc_bound_text"))
+
+  values <- c(
+    iconv("M\u00fcller", "UTF-8", "latin1"),
+    NA_character_,
+    "",
+    "\u6771\u4eac",
+    strrep("\U0001f415", 50)
+  )
+  rs <- dbSendStatement(con, "INSERT INTO dbo.odbc_bound_text VALUES (?, ?)")
+  tryCatch(
+    dbBind(rs, list(seq_along(values), values), batch_rows = 2),
+    finally = dbClearResult(rs)
+  )
+
+  res <- dbGetQuery(con, "SELECT txt FROM dbo.odbc_bound_text ORDER BY id")
+  expect_identical(res$txt, enc2utf8(values))
 })
 
 test_that("can parse SQL server identifiers", {
@@ -231,22 +452,212 @@ test_that("odbcPreviewObject doesn't warn about pending rows", {
   expect_equal(nrow(res), 3)
 })
 
+test_that("odbcPreviewObject() lists a routine's parameters", {
+  con <- test_con("SQLSERVER")
+  proc <- "odbc_preview_proc"
+  fn <- "odbc_preview_fn"
+  dbExecute(con, paste0("DROP PROCEDURE IF EXISTS dbo.", proc))
+  dbExecute(con, paste0("DROP FUNCTION IF EXISTS dbo.", fn))
+  dbExecute(
+    con,
+    paste0(
+      "CREATE PROCEDURE dbo.",
+      proc,
+      " @x int, @y decimal(10, 2) OUTPUT AS SET @y = @x"
+    )
+  )
+  dbExecute(
+    con,
+    paste0(
+      "CREATE FUNCTION dbo.",
+      fn,
+      " (@x int) RETURNS int AS BEGIN RETURN @x END"
+    )
+  )
+  on.exit({
+    dbExecute(con, paste0("DROP PROCEDURE IF EXISTS dbo.", proc))
+    dbExecute(con, paste0("DROP FUNCTION IF EXISTS dbo.", fn))
+  })
+
+  res <- odbcPreviewObject(
+    con,
+    rowLimit = 10,
+    procedure = proc,
+    schema = "dbo",
+    catalog = "master"
+  )
+  expect_equal(res$parameter, c("@RETURN_VALUE", "@x", "@y"))
+  expect_equal(res$direction, c("return", "in", "inout"))
+  expect_equal(res$type, c("int", "int", "decimal"))
+  expect_equal(res$digits[3], 2)
+
+  res <- odbcPreviewObject(
+    con,
+    rowLimit = 1,
+    `function` = fn,
+    schema = "dbo",
+    catalog = "master"
+  )
+  expect_equal(res$parameter, "@RETURN_VALUE")
+})
+
+test_that("a failing SQLProcedureColumns yields no parameters", {
+  con <- test_con("SQLSERVER")
+  # An unfetched result leaves the connection busy, so catalog calls fail.
+  res <- dbSendQuery(con, "SELECT * FROM sys.all_objects")
+  on.exit(suppressWarnings(dbClearResult(res)))
+
+  flds <- odbcListColumns(con, procedure = "x", schema = "dbo")
+  expect_equal(nrow(flds), 0)
+  preview <- odbcPreviewObject(
+    con,
+    rowLimit = 5,
+    procedure = "x",
+    schema = "dbo"
+  )
+  expect_equal(nrow(preview), 0)
+})
+
 test_that("dates should always be interpreted in the system time zone (#398)", {
   con <- test_con("SQLSERVER")
   # TODO: resolve the issue requiring this skip
-  skip_if(grepl("RStudio", dbGetInfo(con)$drivername), "Pro Drivers fail this test.")
-  res <- dbGetQuery(con, "SELECT CAST(? AS date)", params = as.Date("2019-01-01"))
+  skip_if(
+    grepl("RStudio", dbGetInfo(con)$drivername),
+    "Pro Drivers fail this test."
+  )
+  res <- dbGetQuery(
+    con,
+    "SELECT CAST(? AS date)",
+    params = as.Date("2019-01-01")
+  )
   expect_equal(res[[1]], as.Date("2019-01-01"))
+})
+
+test_that("table and column filters respect Latin-1 input", {
+  con <- test_con("SQLSERVER")
+  table <- "odbcM\u00fcller"
+  column <- "Gr\u00f6sse"
+  dbExecute(con, paste0("CREATE TABLE dbo.[", table, "] ([", column, "] int)"))
+  on.exit(dbExecute(con, paste0("DROP TABLE dbo.[", table, "]")))
+
+  pattern <- iconv(table, "UTF-8", "latin1")
+  expect_identical(dbExistsTable(con, pattern, schema_name = "dbo"), TRUE)
+  tables <- odbcConnectionTables(con, pattern, schema_name = "dbo")
+  expect_identical(tables$table_name, table)
+  expect_identical(Encoding(tables$table_name), "UTF-8")
+
+  cols <- odbcConnectionColumns(
+    con,
+    pattern,
+    schema_name = "dbo",
+    column_name = iconv(column, "UTF-8", "latin1")
+  )
+  expect_identical(cols$name, column)
+  expect_identical(Encoding(cols$name), "UTF-8")
+})
+
+test_that("dbColumnInfo and dbFetch mark non-ASCII names as UTF-8", {
+  con <- test_con("SQLSERVER")
+  expected <- c("M\u00fcller", "\u6771\u4eac")
+  res <- dbSendQuery(con, "SELECT 1 AS [M\u00fcller], 2 AS [\u6771\u4eac]")
+  on.exit(dbClearResult(res))
+
+  info <- dbColumnInfo(res)$name
+  expect_identical(info, expected)
+  expect_identical(Encoding(info), c("UTF-8", "UTF-8"))
+  expect_identical(names(dbFetch(res, n = 0)), expected)
+  cols <- names(dbFetch(res))
+  expect_identical(cols, expected)
+  expect_identical(Encoding(cols), c("UTF-8", "UTF-8"))
 })
 
 test_that("UTF in VARCHAR is not truncated", {
   con <- test_con("SQLSERVER")
-  value <- "grün"
-  res <- dbGetQuery(
-    con,
-    paste0("SELECT '", value, "' AS colone")
+  values <- c("gr\u00FCn", "100\u20ac")
+  for (value in values) {
+    res <- dbGetQuery(
+      con,
+      paste0("SELECT '", value, "' AS colone")
+    )
+    expect_equal(value, res[[1]])
+  }
+})
+
+test_that("UTF in NVARCHAR is not truncated", {
+  con <- test_con("SQLSERVER")
+  values <- c("gr\u00F8nn", "\u00C5lesund", "\U1F415")
+  for (value in values) {
+    res <- dbGetQuery(
+      con,
+      paste0("SELECT N'", value, "' AS colone")
+    )
+    expect_equal(value, res[[1]])
+  }
+})
+
+test_that("VARCHAR and NVARCHAR handle special characters correctly", {
+  con <- test_con("SQLSERVER")
+
+  df <- data.frame(
+    varchar_col = "\u20ac", # €
+    nvarchar_col = "\u00c5", # Å
+    emoji_col = "\U1F415", # 🐕
+    stringsAsFactors = FALSE
   )
-  expect_equal(value, res[[1]])
+
+  tbl <- local_table(
+    con,
+    "test_varchar_nvarchar_special",
+    df,
+    field.types = c(
+      varchar_col = "VARCHAR(10)",
+      nvarchar_col = "NVARCHAR(10)",
+      emoji_col = "NVARCHAR(10)"
+    )
+  )
+  res <- DBI::dbReadTable(con, tbl)
+  expect_equal(res$varchar_col, df$varchar_col)
+  expect_equal(res$nvarchar_col, df$nvarchar_col)
+  expect_equal(res$emoji_col, df$emoji_col)
+})
+
+# Same test but use dbExecute and dbGetQuery to verify that the special characters are handled correctly in both cases.
+test_that("VARCHAR and NVARCHAR handle special characters correctly with dbExecute and dbGetQuery", {
+  con <- test_con("SQLSERVER")
+
+  df <- data.frame(
+    varchar_col = character(),
+    nvarchar_col = character(),
+    emoji_col = character(),
+    stringsAsFactors = FALSE
+  )
+
+  tbl <- local_table(
+    con,
+    "test_varchar_nvarchar_special_execute",
+    df,
+    field.types = c(
+      varchar_col = "VARCHAR(10)",
+      nvarchar_col = "NVARCHAR(10)",
+      emoji_col = "NVARCHAR(10)"
+    )
+  )
+
+  # Use dbExecute to insert data into the table
+  dbExecute(
+    con,
+    paste(
+      "INSERT INTO",
+      tbl,
+      "(varchar_col, nvarchar_col, emoji_col) VALUES (N'\u20ac', N'\u00c5', N'\U1F415')"
+    )
+  )
+
+  # Use dbGetQuery to retrieve data from the table
+  res <- dbGetQuery(con, paste0("SELECT * FROM ", tbl))
+  expect_equal(res$varchar_col, '\u20ac')
+  expect_equal(res$nvarchar_col, '\u00c5')
+  expect_equal(res$emoji_col, '\U1F415')
 })
 
 test_that("Zero-row-fetch does not move cursor", {
@@ -274,9 +685,17 @@ test_that("dbExistsTable accounts for local temp tables", {
   tbl_name <- "#myTemp"
   tbl_name2 <- "##myTemp"
   tbl_name3 <- "#myTemp2"
-  DBI::dbExecute(con, paste0("CREATE TABLE ", tbl_name, " (
+  DBI::dbExecute(
+    con,
+    paste0(
+      "CREATE TABLE ",
+      tbl_name,
+      " (
     id int not null,
-    primary key (id) )"), immediate = TRUE)
+    primary key (id) )"
+    ),
+    immediate = TRUE
+  )
   expect_true(dbExistsTable(con, tbl_name))
   expect_true(dbExistsTable(con, tbl_name, catalog_name = "tempdb"))
   # Fail because not recognized as temp table ( catalog not tempdb )
@@ -296,13 +715,17 @@ test_that("can create / write to temp table", {
   locTblName <- "#myloctmp"
 
   df <- data.frame(name = c("one", "two"), value = c(1, 2))
-  values <- sqlData(con, row.names = FALSE, df[, , drop = FALSE])
+  values <- sqlData(con, row.names = FALSE, df[,, drop = FALSE])
 
   nm <- dbQuoteIdentifier(con, locTblName)
   fields <- createFields(con, values, row.names = FALSE, field.types = NULL)
   expected <- DBI::SQL(paste0(
-    "CREATE TABLE ", nm, " (\n",
-    "  ", paste(fields, collapse = ",\n  "), "\n)\n"
+    "CREATE TABLE ",
+    nm,
+    " (\n",
+    "  ",
+    paste(fields, collapse = ",\n  "),
+    "\n)\n"
   ))
 
   ret1 <- sqlCreateTable(con, locTblName, values, temporary = TRUE)
@@ -319,48 +742,91 @@ test_that("can create / write to temp table", {
   expect_equal(nrow(res), 2 * nrow(mtcars))
 
   globTblName <- "##myglobtmp"
-  expect_snapshot_warning(sqlCreateTable(con, globTblName, values, temporary = TRUE))
+  expect_snapshot_warning(sqlCreateTable(
+    con,
+    globTblName,
+    values,
+    temporary = TRUE
+  ))
   expect_no_warning(sqlCreateTable(con, globTblName, values, temporary = FALSE))
   # ensure we include global temp tables in dbListTables output (#509)
   local_table(con, globTblName, mtcars)
   expect_true(globTblName %in% dbListTables(con))
 
   notTempTblName <- "nottemp"
-  expect_snapshot_warning(sqlCreateTable(con, notTempTblName, values, temporary = TRUE))
-  expect_no_warning(sqlCreateTable(con, notTempTblName, values, temporary = FALSE))
+  expect_snapshot_warning(sqlCreateTable(
+    con,
+    notTempTblName,
+    values,
+    temporary = TRUE
+  ))
+  expect_no_warning(sqlCreateTable(
+    con,
+    notTempTblName,
+    values,
+    temporary = FALSE
+  ))
 })
 
-test_that("independent encoding of column entries and names (#834)", {
-  skip_on_os("windows")
-  # PRO Driver does not present "AutoTranslate" option.
-  # Cursory investigation seems to indicate behavior is equivalent
-  # to AutoTranslate being set to "yes" ( character data is returned
-  # as UTF encoded, rather than in the code page corresponding to the
-  # collation ).
+test_that("varchar and column names round-trip as UTF-8 (#834)", {
+  # The Pro driver does not support AutoTranslate.
   skip_if(Sys.getenv("ODBC_DRIVERS_VINTAGE") != "OEM")
-  rawVal1 <- as.raw(c(0x72, 0xc3, 0xa6, 0x76, 0x65, 0x6e))
-  rawVal2 <- as.raw(c(0xc3, 0xa5, 0x6c, 0x65, 0x6e, 0x73))
-  rawVal3 <- as.raw(c(0xc3, 0xb8, 0x72, 0x72, 0x65, 0x64))
-  rawCol <-  as.raw(c(0x62, 0xc3, 0xb8, 0x76, 0x73))
+
   df <- data.frame(
-    var_char_col = c('kanin', rawToChar(rawVal1), rawToChar(rawVal2), rawToChar(rawVal3)),
+    var_char_col = c("kanin", "r\u00e6ven", "\u00e5lens", "\u00f8rred"),
     col = 1
   )
-  colnames(df)[2] <- rawToChar(rawCol)
-  conn <- test_con("SQLSERVER", encoding = "latin1", AutoTranslate = "no")
-  on.exit({
-    dbExecute(conn, "DROP TABLE deleteme_Danish_Norwegian_CI_AS.testschema.deleteme")
-    dbExecute(conn, "DROP SCHEMA IF EXISTS testschema")
+  names(df)[2] <- "b\u00f8vs"
+
+  conn <- test_con("SQLSERVER")
+  withr::defer(dbDisconnect(conn))
+  dbExecute(
+    conn,
+    "CREATE DATABASE deleteme_Danish_Norwegian_CI_AS COLLATE Danish_Norwegian_CI_AS"
+  )
+  withr::defer({
     dbExecute(conn, "USE tempdb")
-    dbExecute(conn, "DROP DATABASE IF EXISTS deleteme_Danish_Norwegian_CI_AS")
+    dbExecute(conn, "DROP DATABASE deleteme_Danish_Norwegian_CI_AS")
   })
-  DBI::dbExecute(conn, "CREATE DATABASE deleteme_Danish_Norwegian_CI_AS COLLATE Danish_Norwegian_CI_AS")
-  DBI::dbExecute(conn, "USE deleteme_Danish_Norwegian_CI_AS")
-  DBI::dbExecute(conn, "CREATE SCHEMA testschema")
-  tbl_id <- DBI::Id(catalog = "deleteme_Danish_Norwegian_CI_AS", schema = "testschema", name = "deleteme")
-  DBI::dbWriteTable(conn, name = tbl_id, df, field.types = c('var_char_col' = 'varchar(5)'), overwrite = TRUE)
-  res <- DBI::dbReadTable(conn, tbl_id)
-  expect_identical(df, res)
+  dbExecute(conn, "USE deleteme_Danish_Norwegian_CI_AS")
+  dbExecute(conn, "CREATE SCHEMA testschema")
+
+  check_roundtrip <- function(con, table) {
+    id <- DBI::Id(
+      catalog = "deleteme_Danish_Norwegian_CI_AS",
+      schema = "testschema",
+      table = table
+    )
+    dbWriteTable(con, id, df, field.types = c(var_char_col = "varchar(5)"))
+    expect_identical(dbReadTable(con, id), df)
+
+    # DBI's default make.names() converts names to the native encoding.
+    res <- dbReadTable(con, id, check.names = FALSE)
+    expect_identical(Encoding(names(res)[2]), "UTF-8")
+    expect_identical(Encoding(res$var_char_col[-1]), rep("UTF-8", 3))
+
+    # Also exercise SQLDescribeParam without dbWriteTable()'s column metadata.
+    # Convert on the server to check which characters were actually stored.
+    name <- dbQuoteIdentifier(con, id)
+    dbExecute(
+      con,
+      paste("INSERT INTO", name, "VALUES (?, 2)"),
+      params = list("r\u00e6ven")
+    )
+    sql <- paste(
+      "SELECT CAST(var_char_col AS nvarchar(5)) FROM",
+      name,
+      "WHERE [b\u00f8vs] = 2"
+    )
+    expect_identical(dbGetQuery(con, sql)[[1]], "r\u00e6ven")
+  }
+
+  check_roundtrip(conn, "defaults")
+
+  legacy <- test_con("SQLSERVER", encoding = "latin1", AutoTranslate = "no")
+  withr::defer(dbDisconnect(legacy))
+  dbExecute(legacy, "USE deleteme_Danish_Norwegian_CI_AS")
+  check_roundtrip(legacy, "legacy")
 })
 
 test_that("DATETIME2 precision (#790)", {
@@ -370,10 +836,18 @@ test_that("DATETIME2 precision (#790)", {
   val <- seed + runif(500, min = 0, max = 1)
   df <- data.frame(dtm = val, dtm2 = val)
 
-  tbl <- local_table(con, "test_datetime2_precision", df,
-    field.types = list("dtm" = "DATETIME", "dtm2" = "DATETIME2(6)"))
+  tbl <- local_table(
+    con,
+    "test_datetime2_precision",
+    df,
+    field.types = list("dtm" = "DATETIME", "dtm2" = "DATETIME2(6)")
+  )
   res <- DBI::dbReadTable(con, tbl)
-  expect_equal(as.POSIXlt(df[[2]])$sec, as.POSIXlt(res[[2]])$sec, tolerance = 1E-7)
+  expect_equal(
+    as.POSIXlt(df[[2]])$sec,
+    as.POSIXlt(res[[2]])$sec,
+    tolerance = 1E-7
+  )
 })
 
 test_that("DATETIMEOFFSET", {
@@ -384,27 +858,50 @@ test_that("DATETIMEOFFSET", {
   drv <- DBI::dbGetInfo(con)$driver.version
   skip_if(
     identical(Sys.getenv("ODBC_DRIVERS_VINTAGE"), "PRO") &&
-      length(drv) == 1 && nzchar(drv) &&
+      length(drv) == 1 &&
+      nzchar(drv) &&
       numeric_version(drv) < numeric_version("1.5.44.0044"),
     sprintf("PRO driver %s is older than engineering build 1.5.44.0044", drv)
   )
 
   # Test writing strings to a `DATETIMEOFFSET` target and reading it back as
   # POSIXct with properly recorded offset.
-  df <- data.frame(tz_char = rep("2025-05-10 19:35:03.123 -02:00", 3), tz = rep("2025-05-10 19:35:03.123 -02:00", 3))
+  df <- data.frame(
+    tz_char = rep("2025-05-10 19:35:03.123 -02:00", 3),
+    tz = rep("2025-05-10 19:35:03.123 -02:00", 3)
+  )
 
   tbl_name <- "test_datetimeoffset"
-  tbl <- local_table(con, tbl_name, df,
-    field.types = list("tz_char" = "VARCHAR(50)", "tz" = "DATETIMEOFFSET"), overwrite = TRUE)
+  tbl <- local_table(
+    con,
+    tbl_name,
+    df,
+    field.types = list("tz_char" = "VARCHAR(50)", "tz" = "DATETIMEOFFSET"),
+    overwrite = TRUE
+  )
   res <- DBI::dbReadTable(con, tbl)
   expect_s3_class(res[[2]], "POSIXct")
-  expect_equal(as.double(res[[2]][1] - as.POSIXct(res[[1]][1]), units = "hours"), 2, tolerance = 1E-4)
+  expect_equal(
+    as.double(res[[2]][1] - as.POSIXct(res[[1]][1]), units = "hours"),
+    2,
+    tolerance = 1E-4
+  )
 
   # Test writing POSIXct to a `DATETIMEOFFSET` target
   tbl_name <- "test_datetimeoffset2"
-  df <- data.frame(tz = c(as.POSIXct("2022-04-01 12:00:00", tz = "Europe/Stockholm"), as.POSIXct("2022-04-01 13:00:00", tz = "Europe/Stockholm")))
-  tbl <- local_table(con, tbl_name, df,
-    field.types = list("tz" = "DATETIMEOFFSET"), overwrite = TRUE)
+  df <- data.frame(
+    tz = c(
+      as.POSIXct("2022-04-01 12:00:00", tz = "Europe/Stockholm"),
+      as.POSIXct("2022-04-01 13:00:00", tz = "Europe/Stockholm")
+    )
+  )
+  tbl <- local_table(
+    con,
+    tbl_name,
+    df,
+    field.types = list("tz" = "DATETIMEOFFSET"),
+    overwrite = TRUE
+  )
   # This result comes back as POSIXct in the timezone of the connection --- UTC in this case
   # However difftime can handle subtracting POSIXct with different timezones.
   res <- DBI::dbReadTable(con, tbl)
@@ -422,27 +919,27 @@ test_that("Mixed success multiple result-sets (#924)", {
 
   tbl <- local_table(con, "test_mixed_success_param_retrieval", df)
   res <- DBI::dbGetQuery(
-      con,
-      "SELECT * FROM test_mixed_success_param_retrieval WHERE ID = ?",
-      params = list(c("A", "B", "C"))
+    con,
+    "SELECT * FROM test_mixed_success_param_retrieval WHERE ID = ?",
+    params = list(c("A", "B", "C"))
   )
   expect_equal(nrow(res), 3)
   res <- DBI::dbGetQuery(
-      con,
-      "SELECT * FROM test_mixed_success_param_retrieval WHERE ID = ?",
-      params = list(c("Z", "A", "B", "C"))
+    con,
+    "SELECT * FROM test_mixed_success_param_retrieval WHERE ID = ?",
+    params = list(c("Z", "A", "B", "C"))
   )
   expect_equal(nrow(res), 3)
   res <- DBI::dbGetQuery(
-      con,
-      "SELECT * FROM test_mixed_success_param_retrieval WHERE ID = ?",
-      params = list(c("A", "Z", "B", "C"))
+    con,
+    "SELECT * FROM test_mixed_success_param_retrieval WHERE ID = ?",
+    params = list(c("A", "Z", "B", "C"))
   )
   expect_equal(nrow(res), 3)
   res <- DBI::dbGetQuery(
-      con,
-      "SELECT * FROM test_mixed_success_param_retrieval WHERE ID = ?",
-      params = list(c("A", "B", "C", "Z"))
+    con,
+    "SELECT * FROM test_mixed_success_param_retrieval WHERE ID = ?",
+    params = list(c("A", "B", "C", "Z"))
   )
   expect_equal(nrow(res), 3)
 })
@@ -454,43 +951,67 @@ test_that("Table-valued parameters", {
   # SQL_SS_TABLE
   skip_if(Sys.getenv("ODBC_DRIVERS_VINTAGE") != "OEM")
   con <- test_con("SQLSERVER")
-  dbExecute(con, "CREATE TYPE tvp_param AS TABLE (col0 INT, col1 BIGINT, col2 VARCHAR(MAX), col3 VARCHAR(MAX), col4 VARCHAR(MAX));")
+  dbExecute(
+    con,
+    "CREATE TYPE tvp_param AS TABLE (col0 INT, col1 BIGINT, col2 VARCHAR(MAX), col3 VARCHAR(MAX), col4 VARCHAR(MAX));"
+  )
   # tvp is second argument to sproc
-  dbExecute(con, "CREATE PROCEDURE tvp_test(@p0 INT, @p1 tvp_param READONLY, @p2 NVARCHAR(MAX)) AS
+  dbExecute(
+    con,
+    "CREATE PROCEDURE tvp_test(@p0 INT, @p1 tvp_param READONLY, @p2 NVARCHAR(MAX)) AS
                   BEGIN
                     SET NOCOUNT ON;
                     SELECT @p0 as p0, col0, col1, col2, col3, col4, @p2 as p2
                     FROM @p1
                     ORDER BY col0;
                     RETURN 0;
-                  END")
+                  END"
+  )
   # a second sproc that takes the tvp as the first argument
-  dbExecute(con, "CREATE PROCEDURE tvp_test2(@p0 tvp_param READONLY, @p1 INT, @p2 NVARCHAR(MAX)) AS
+  dbExecute(
+    con,
+    "CREATE PROCEDURE tvp_test2(@p0 tvp_param READONLY, @p1 INT, @p2 NVARCHAR(MAX)) AS
                   BEGIN
                     SET NOCOUNT ON;
                     SELECT @p1 as p0, col0, col1, col2, col3, col4, @p2 as p2
                     FROM @p0
                     ORDER BY col0;
                     RETURN 0;
-                  END")
+                  END"
+  )
   on.exit({
     dbExecute(con, "DROP PROCEDURE tvp_test")
     dbExecute(con, "DROP PROCEDURE tvp_test2")
     dbExecute(con, "DROP TYPE tvp_param")
   })
 
-  df.param <- data.frame(int = 1:10, bigint = 1:10, vrchr = rownames(mtcars)[1:10],
-    vrchr2 = as.character(iris$Species[1:10]), vrchr3 = LETTERS[1:10], stringsAsFactors = FALSE)
-  res <- dbGetQuery(con, "{ CALL tvp_test(?, ?, ?) }", params = list(100, df.param, "Lorem ipsum dolor sit amet"))
+  df.param <- data.frame(
+    int = 1:10,
+    bigint = 1:10,
+    vrchr = rownames(mtcars)[1:10],
+    vrchr2 = as.character(iris$Species[1:10]),
+    vrchr3 = LETTERS[1:10]
+  )
+  res <- dbGetQuery(
+    con,
+    "{ CALL tvp_test(?, ?, ?) }",
+    params = list(100, df.param, "Lorem ipsum dolor sit amet")
+  )
 
-  expected <- cbind(data.frame("p0" = as.integer(100)), df.param,
-    data.frame("p2" = "Lorem ipsum dolor sit amet", stringsAsFactors = FALSE))
+  expected <- cbind(
+    data.frame("p0" = as.integer(100)),
+    df.param,
+    data.frame("p2" = "Lorem ipsum dolor sit amet")
+  )
   colnames(expected) <- c("p0", "col0", "col1", "col2", "col3", "col4", "p2")
   expected$col1 <- bit64::as.integer64(expected$col1)
   expect_identical(res, expected)
 
-  res <- dbGetQuery(con, "{ CALL tvp_test2(?, ?, ?) }",
-    params = list(df.param, 100, "Lorem ipsum dolor sit amet"))
+  res <- dbGetQuery(
+    con,
+    "{ CALL tvp_test2(?, ?, ?) }",
+    params = list(df.param, 100, "Lorem ipsum dolor sit amet")
+  )
   expect_identical(res, expected)
 })
 
@@ -500,13 +1021,24 @@ test_that("Variable date type storage", {
   tbl_name <- "datevariablestoragetest"
   # INTSXP storage
   data <- data.frame(
-       "dates" = seq.Date(from = as.Date("2020-01-01"), to = as.Date("2020-01-02"), by = "1 day"),
-       "dtms" = seq.POSIXt(from = as.POSIXct("2020-01-01", tz = "UTC"), to = as.POSIXct("2020-01-02", tz = "UTC"), length.out = 2L)
+    "dates" = seq.Date(
+      from = as.Date("2020-01-01"),
+      to = as.Date("2020-01-02"),
+      by = "1 day"
+    ),
+    "dtms" = seq.POSIXt(
+      from = as.POSIXct("2020-01-01", tz = "UTC"),
+      to = as.POSIXct("2020-01-02", tz = "UTC"),
+      length.out = 2L
+    )
   )
   # REALSXP storage
   data_real <- data.frame(
-       "dates" = c(as.Date("2020-01-01"), as.Date("2020-01-02")),
-       "dtms" = c(as.POSIXct("2020-01-01", tz = "UTC"), as.POSIXct("2020-01-02", tz = "UTC"))
+    "dates" = c(as.Date("2020-01-01"), as.Date("2020-01-02")),
+    "dtms" = c(
+      as.POSIXct("2020-01-01", tz = "UTC"),
+      as.POSIXct("2020-01-02", tz = "UTC")
+    )
   )
   # 1. Writing both should succeed
   # 2. They should both come back with REALSXP storage
@@ -520,7 +1052,10 @@ test_that("Variable date type storage", {
 })
 
 test_that("Recycling in dbBind works (#491)", {
-  dat_in <- data.frame(id = 1000:1004, timestamp = sprintf("2022-04-01 12:00:%02d -04:00", 1:5))
+  dat_in <- data.frame(
+    id = 1000:1004,
+    timestamp = sprintf("2022-04-01 12:00:%02d -04:00", 1:5)
+  )
   dat_expect <- subset(dat_in, id %in% 1003:1004) |>
     transform(timestamp = as.POSIXct(timestamp, tz = "America/New_York"))
   rownames(dat_expect) <- NULL
@@ -531,21 +1066,43 @@ test_that("Recycling in dbBind works (#491)", {
   drv <- DBI::dbGetInfo(con)$driver.version
   skip_if(
     identical(Sys.getenv("ODBC_DRIVERS_VINTAGE"), "PRO") &&
-      length(drv) == 1 && nzchar(drv) &&
+      length(drv) == 1 &&
+      nzchar(drv) &&
       numeric_version(drv) < numeric_version("1.5.49.0049"),
     sprintf("PRO driver %s is older than engineering build 1.5.49.0049", drv)
   )
-  tbl_name <- local_table(con, "recyclingtemptable", dat_in,
-                          field.types = c(id = "int", timestamp = "DATETIMEOFFSET"))
+  tbl_name <- local_table(
+    con,
+    "recyclingtemptable",
+    dat_in,
+    field.types = c(id = "int", timestamp = "DATETIMEOFFSET")
+  )
 
-  res <- dbSendStatement(con, paste("select * from ", tbl_name, " where id = ? and timestamp > ? order by id"))
-  expect_silent( dbBind(res, list(1003:1004, "2022-04-01 12:00:02.000000 +00:00")) )
-  expect_silent( ret <- dbFetch(res) )
+  res <- dbSendStatement(
+    con,
+    paste(
+      "select * from ",
+      tbl_name,
+      " where id = ? and timestamp > ? order by id"
+    )
+  )
+  expect_silent(dbBind(
+    res,
+    list(1003:1004, "2022-04-01 12:00:02.000000 +00:00")
+  ))
+  expect_silent(ret <- dbFetch(res))
   dbClearResult(res)
   attr(ret$timestamp, "tzone") <- attr(dat_expect$timestamp, "tzone")
   expect_equal(ret, dat_expect)
 
-  res <- dbSendStatement(con, paste("select * from ", tbl_name, " where id = ? and timestamp > ? order by id"))
+  res <- dbSendStatement(
+    con,
+    paste(
+      "select * from ",
+      tbl_name,
+      " where id = ? and timestamp > ? order by id"
+    )
+  )
   expect_error(
     # different lengths: 3 and 2
     dbBind(res, list(1003:1005, rep("2022-04-01 12:00:02.000000 +00:00", 2))),

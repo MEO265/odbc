@@ -1,5 +1,50 @@
 # odbc (development version)
 
+## Breaking changes
+
+* `dbConnect()` now uses the Unicode ODBC API and ignores the deprecated `encoding` and `name_encoding` arguments. Some databases require switching to a Unicode driver, such as PostgreSQL Unicode (#944, #1018).
+
+## Bug fixes and minor improvements
+
+* Character data and column names are returned to R as UTF-8. Queries and bound parameters support non-ASCII characters on Windows (#945, #1018).
+
+* The RStudio/Posit Connections Pane now lists stored procedures and functions
+  alongside tables and views, enumerated via the ODBC `SQLProcedures` call,
+  each with its own icon.
+
+* Snowflake: expanding a database in the Connections Pane now lists only that database's schemas.
+
+* Views once again show their icon in the RStudio Connections Pane.
+
+* `dbExistsTable()` no longer treats `_` as a wildcard on SQL Server.
+
+# odbc 1.7.2
+
+* odbc now requires R 4.2.0.
+
+* Fixed silent truncation of `BINARY`/`VARBINARY` data larger than 1024 bytes
+  when the driver does not report the remaining data length (`SQL_NO_TOTAL`)
+  during chunked retrieval, as seen with the Databricks/Simba Spark
+  driver (#1024).
+
+# odbc 1.7.1
+
+* `databricks()` driver auto-detection now recognizes the Windows driver
+  name `Databricks ODBC Driver`.
+
+* `databricks()` now sets `DefaultStringColumnLength` to 65535 by default.
+  The driver reports `STRING` columns as `VARCHAR(DefaultStringColumnLength)`
+  and silently truncates longer values; its own default of 255 caused string
+  data to be cut off after roughly 1000 characters. Pass
+  `defaultStringColumnLength` to `dbConnect()` to override (#1023).
+
+* Update vendored cctz to current upstream, including local build compatibility
+  fixes retained for R package and Windows builds.
+
+* Numeric connection string arguments no longer fall back to scientific
+  notation in `build_connection_string()`, which avoids malformed driver
+  attributes such as `DefaultStringColumnLength` (#934).
+
 # odbc 1.7.0
 
 ## Databricks

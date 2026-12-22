@@ -41,18 +41,24 @@ odbcListObjectTypes.default <- function(connection) {
   # See if we have views too.  A little more elaborate than just
   # checking if any( table_types == "VIEW" ), because some back-ends
   # may contain VIEW "look-alikes".  For example PostgreSQL/"MATVIEW".
-  # The icon url is that of the default Rstudio IDE resource location.
-  # It gets automatically pulled in for an object type "view" ( but
-  # not for some of the other ones ).  Should we not want to encode that
-  # dependency, we can just bring that PNG into this package.
+  # Don't supply an icon: front end will fall back to its built-in icon
+  # (looked up by type name, so just "view") when none is given.
   table_types <- tolower(string_values(odbcConnectionTableTypes(connection)))
   viewlike <- grep("view", table_types, value = TRUE)
   viewlike_types <- sapply(
     viewlike,
-    function(i) list(contains = "data", icon = "connections/objects/view.png"),
+    \(i) list(contains = "data"),
     simplify = FALSE
   )
   obj_types <- c(obj_types, viewlike_types)
+
+  obj_types <- c(
+    obj_types,
+    list(
+      procedure = list(contains = "data", icon = objectTypeIcon("procedure")),
+      `function` = list(contains = "data", icon = objectTypeIcon("function"))
+    )
+  )
 
   # check for schema support
   if (connection@info$supports.schema) {
@@ -65,6 +71,13 @@ odbcListObjectTypes.default <- function(connection) {
   }
 
   obj_types
+}
+
+# RStudio needs a PNG; Positron draws icons unscaled, so gets a 16px SVG.
+objectTypeIcon <- function(type) {
+  ext <- if (is_positron()) "svg" else "png"
+  path <- system.file("icons", paste0(type, ".", ext), package = "odbc")
+  if (nzchar(path)) path
 }
 
 #' List objects in a connection.
@@ -87,12 +100,14 @@ odbcListObjects <- function(connection, ...) {
 }
 
 #' @export
-odbcListObjects.OdbcConnection <- function(connection,
-                                           catalog = NULL,
-                                           schema = NULL,
-                                           name = NULL,
-                                           type = NULL,
-                                           ...) {
+odbcListObjects.OdbcConnection <- function(
+  connection,
+  catalog = NULL,
+  schema = NULL,
+  name = NULL,
+  type = NULL,
+  ...
+) {
   check_string(catalog, allow_null = TRUE)
   check_string(schema, allow_null = TRUE)
   check_string(name, allow_null = TRUE)
@@ -103,14 +118,13 @@ odbcListObjects.OdbcConnection <- function(connection,
   if (is.null(catalog)) {
     catalogs <- tryCatch(
       string_values(odbcConnectionCatalogs(connection)),
-      error = function(err) character()
+      error = \(err) character()
     )
     if (length(catalogs) > 0) {
       return(
         data.frame(
           name = catalogs,
-          type = rep("catalog", times = length(catalogs)),
-          stringsAsFactors = FALSE
+          type = rep("catalog", times = length(catalogs))
         )
       )
     }
@@ -124,8 +138,7 @@ odbcListObjects.OdbcConnection <- function(connection,
       return(
         data.frame(
           name = schemas,
-          type = rep("schema", times = length(schemas)),
-          stringsAsFactors = FALSE
+          type = rep("schema", times = length(schemas))
         )
       )
     }
@@ -133,15 +146,35 @@ odbcListObjects.OdbcConnection <- function(connection,
 
   objs <- tryCatch(
     odbcConnectionTables(connection, name, catalog, schema, table_type = type),
-    error = function(e) NULL
+    error = \(e) NULL
   )
-  # just return a list of the objects and their types, possibly filtered by the
+  # a list of the table-like objects and their types, possibly filtered by the
   # options above
-  data.frame(
+  result <- data.frame(
     name = objs[["table_name"]],
-    type = tolower(objs[["table_type"]]),
-    stringsAsFactors = FALSE
+    type = tolower(objs[["table_type"]])
   )
+
+  if (is.null(type) || tolower(type) %in% c("procedure", "function")) {
+    procs <- tryCatch(
+      odbcConnectionProcedures(connection, name, catalog, schema),
+      error = function(e) NULL
+    )
+    if (!is.null(procs) && nrow(procs) > 0) {
+      # SQL_PT_FUNCTION
+      kind <- ifelse(procs[["procedure_type"]] %in% 2L, "function", "procedure")
+      keep <- if (is.null(type)) TRUE else kind == tolower(type)
+      result <- rbind(
+        result,
+        data.frame(
+          name = procs[["procedure_name"]][keep],
+          type = kind[keep],
+          stringsAsFactors = FALSE
+        )
+      )
+    }
+  }
+  result
 }
 
 #' List columns in an object.
@@ -168,7 +201,9 @@ computeHostName <- function(connection) {
     string_values(c(
       connection@info$username,
       connection@info$dbname,
-      if (!identical(connection@info$servername, connection@info$dbname)) connection@info$servername
+      if (!identical(connection@info$servername, connection@info$dbname)) {
+        connection@info$servername
+      }
     ))
   )
 }
@@ -191,14 +226,16 @@ computeDisplayName <- function(connection) {
   # add server name (if it isn't already the display name, which can be the case
   # for serverless DBMS)
   if (!identical(server_name, display_name)) {
-    display_name <- paste(collapse = " - ", string_values(c(display_name, server_name)))
+    display_name <- paste(
+      collapse = " - ",
+      string_values(c(display_name, server_name))
+    )
   }
 
   display_name
 }
 
 validateObjectName <- function(table, view, ..., call = caller_env()) {
-
   # Handle view look-alike object types
   # ( e.g. PostgreSQL/"matview" )
   args <- list(...)
@@ -213,20 +250,32 @@ validateObjectName <- function(table, view, ..., call = caller_env()) {
 }
 
 #' @export
-odbcListColumns.OdbcConnection <- function(connection,
-                                           table = NULL,
-                                           view = NULL,
-                                           catalog = NULL,
-                                           schema = NULL,
-                                           ...) {
+odbcListColumns.OdbcConnection <- function(
+  connection,
+  table = NULL,
+  view = NULL,
+  procedure = NULL,
+  `function` = NULL,
+  catalog = NULL,
+  schema = NULL,
+  ...
+) {
   check_string(table, allow_null = TRUE)
   check_string(view, allow_null = TRUE)
+  check_string(procedure, allow_null = TRUE)
+  check_string(`function`, allow_null = TRUE, arg = "function")
   check_string(catalog, allow_null = TRUE)
   check_string(schema, allow_null = TRUE)
 
+  routine <- procedure %||% `function`
+  if (!is.null(routine)) {
+    return(procedureColumnsAsFields(connection, routine, catalog, schema))
+  }
+
   name <- validateObjectName(table, view, ...)
   # specify schema or catalog if given
-  cols <- odbcConnectionColumns(connection,
+  cols <- odbcConnectionColumns(
+    connection,
     name = name,
     catalog_name = catalog,
     schema_name = schema
@@ -235,8 +284,75 @@ odbcListColumns.OdbcConnection <- function(connection,
   # extract and name fields for observer
   data.frame(
     name = cols[["name"]],
-    type = cols[["field.type"]],
+    type = cols[["field.type"]]
+  )
+}
+
+# Pane fields: name, and type with direction, e.g. "int (in)".
+procedureColumnsAsFields <- function(connection, procedure, catalog, schema) {
+  params <- procedureParameters(connection, procedure, catalog, schema)
+  data.frame(
+    name = params[["parameter"]],
+    type = paste0(
+      params[["type"]],
+      " (",
+      params[["direction"]],
+      ")",
+      recycle0 = TRUE
+    ),
     stringsAsFactors = FALSE
+  )
+}
+
+procedureParameters <- function(connection, procedure, catalog, schema) {
+  params <- tryCatch(
+    odbcConnectionProcedureColumns(
+      connection,
+      name = procedure,
+      catalog_name = catalog,
+      schema_name = schema,
+      exact = TRUE
+    ),
+    error = \(e) NULL
+  )
+  if (is.null(params) || nrow(params) == 0) {
+    return(data.frame(
+      parameter = character(),
+      direction = character(),
+      type = character(),
+      size = integer(),
+      digits = integer(),
+      nullable = logical(),
+      stringsAsFactors = FALSE
+    ))
+  }
+  params <- params[order(params[["ordinal_position"]]), , drop = FALSE]
+
+  # ODBC COLUMN_TYPE codes
+  direction <- c(
+    "0" = "unknown",
+    "1" = "in",
+    "2" = "inout",
+    "3" = "result",
+    "4" = "out",
+    "5" = "return"
+  )[as.character(params[["column_type"]])]
+  direction[is.na(direction)] <- "unknown"
+
+  # Return values may be unnamed
+  nm <- params[["column_name"]]
+  nm[!nzchar(nm)] <- "<return value>"
+
+  data.frame(
+    parameter = nm,
+    direction = unname(direction),
+    type = params[["type_name"]],
+    size = params[["column_size"]],
+    digits = params[["decimal_digits"]],
+    # SQL_NO_NULLS (0), SQL_NULLABLE (1), SQL_NULLABLE_UNKNOWN (2)
+    nullable = c(FALSE, TRUE, NA)[params[["nullable"]] + 1],
+    stringsAsFactors = FALSE,
+    row.names = NULL
   )
 }
 
@@ -258,25 +374,39 @@ odbcPreviewObject <- function(connection, rowLimit, ...) {
 }
 
 #' @export
-odbcPreviewObject.OdbcConnection <- function(connection,
-                                             rowLimit,
-                                             table = NULL,
-                                             view = NULL,
-                                             schema = NULL,
-                                             catalog = NULL,
-                                             ...) {
+odbcPreviewObject.OdbcConnection <- function(
+  connection,
+  rowLimit,
+  table = NULL,
+  view = NULL,
+  procedure = NULL,
+  `function` = NULL,
+  schema = NULL,
+  catalog = NULL,
+  ...
+) {
   check_number_whole(rowLimit)
   check_string(table, allow_null = TRUE)
   check_string(view, allow_null = TRUE)
+  check_string(procedure, allow_null = TRUE)
+  check_string(`function`, allow_null = TRUE, arg = "function")
   check_string(schema, allow_null = TRUE)
   check_string(catalog, allow_null = TRUE)
+
+  # Routines have no rows; preview their parameters.
+  routine <- procedure %||% `function`
+  if (!is.null(routine)) {
+    params <- procedureParameters(connection, routine, catalog, schema)
+    return(params[seq_len(min(nrow(params), rowLimit)), , drop = FALSE])
+  }
 
   # extract object name from arguments
   name <- validateObjectName(table, view, ...)
 
   # prepend schema if specified
   if (!is.null(schema)) {
-    name <- paste(dbQuoteIdentifier(connection, schema),
+    name <- paste(
+      dbQuoteIdentifier(connection, schema),
       dbQuoteIdentifier(connection, name),
       sep = "."
     )
@@ -287,7 +417,9 @@ odbcPreviewObject.OdbcConnection <- function(connection,
     name <- paste(dbQuoteIdentifier(connection, catalog), name, sep = ".")
   }
 
-  dbGetQuery(connection, odbcPreviewQuery(connection, rowLimit, name),
+  dbGetQuery(
+    connection,
+    odbcPreviewQuery(connection, rowLimit, name),
     n = rowLimit
   )
 }
@@ -308,24 +440,32 @@ odbcPreviewQuery <- function(connection, rowLimit, name) {
 
 #' Common top-N syntax ( MYSQL, PSQL, DB2, SNOWFLAKE, etc )
 #' @rdname odbcPreviewQuery
+#' @export
 odbcPreviewQuery.OdbcConnection <- function(connection, rowLimit, name) {
   paste0("SELECT * FROM ", name, " LIMIT ", rowLimit)
 }
 
 #' SQL Server specific top-N syntax
 #' @rdname odbcPreviewQuery
-`odbcPreviewQuery.Microsoft SQL Server` <- function(connection, rowLimit, name) {
+#' @export
+`odbcPreviewQuery.Microsoft SQL Server` <- function(
+  connection,
+  rowLimit,
+  name
+) {
   paste0("SELECT TOP ", rowLimit, " * FROM ", name)
 }
 
 #' Teradata specific top-N syntax
 #' @rdname odbcPreviewQuery
+#' @export
 `odbcPreviewQuery.Teradata` <- function(connection, rowLimit, name) {
   paste0("SELECT TOP ", rowLimit, " * FROM ", name)
 }
 
 #' Oracle specific top-N syntax
 #' @rdname odbcPreviewQuery
+#' @export
 odbcPreviewQuery.Oracle <- function(connection, rowLimit, name) {
   paste0("SELECT * FROM ", name, " WHERE ROWNUM <= ", rowLimit)
 }
@@ -375,7 +515,7 @@ odbcConnectionActions <- function(connection) {
           icon = system.file("icons/edit-sql.png", package = "odbc"),
           callback = function() {
             varname <- Filter(
-              function(e) identical(get(e, envir = .GlobalEnv), connection),
+              \(e) identical(get(e, envir = .GlobalEnv), connection),
               ls(envir = .GlobalEnv)
             )
 
@@ -383,7 +523,10 @@ odbcConnectionActions <- function(connection) {
             columnPos <- 6
             if (nrow(tables) == 0) {
               contents <- paste(
-                paste0("-- !preview conn=", ifelse(length(varname) > 0, varname[[1]], "")),
+                paste0(
+                  "-- !preview conn=",
+                  ifelse(length(varname) > 0, varname[[1]], "")
+                ),
                 "",
                 "SELECT 1",
                 "",
@@ -395,13 +538,27 @@ odbcConnectionActions <- function(connection) {
               tableName <- dbQuoteIdentifier(connection, firstTable$table_name)
 
               # add schema
-              if (!is.na(firstTable$table_schema) && nchar(firstTable$table_schema) > 0) {
-                tableName <- paste(dbQuoteIdentifier(connection, firstTable$table_schema), tableName, sep = ".")
+              if (
+                !is.na(firstTable$table_schema) &&
+                  nchar(firstTable$table_schema) > 0
+              ) {
+                tableName <- paste(
+                  dbQuoteIdentifier(connection, firstTable$table_schema),
+                  tableName,
+                  sep = "."
+                )
               }
 
               # add catalog
-              if (!is.na(firstTable$table_catalog) && nchar(firstTable$table_catalog) > 0) {
-                tableName <- paste(dbQuoteIdentifier(connection, firstTable$table_catalog), tableName, sep = ".")
+              if (
+                !is.na(firstTable$table_catalog) &&
+                  nchar(firstTable$table_catalog) > 0
+              ) {
+                tableName <- paste(
+                  dbQuoteIdentifier(connection, firstTable$table_catalog),
+                  tableName,
+                  sep = "."
+                )
               }
 
               contents <- paste(
@@ -415,23 +572,34 @@ odbcConnectionActions <- function(connection) {
               columnPos <- 14
             }
 
-            documentNew("sql", contents, row = 2, column = columnPos, execute = FALSE)
+            documentNew(
+              "sql",
+              contents,
+              row = 2,
+              column = columnPos,
+              execute = FALSE
+            )
           }
         )
       )
     )
   }
 
-  actions <- c(actions, list(
-    Help = list(
-      # show README for this package as the help; we will update to a more
-      # helpful (and/or more driver-specific) website once one exists
-      icon = "",
-      callback = function() {
-        utils::browseURL("https://github.com/rstats-db/odbc/blob/master/README.md")
-      }
+  actions <- c(
+    actions,
+    list(
+      Help = list(
+        # show README for this package as the help; we will update to a more
+        # helpful (and/or more driver-specific) website once one exists
+        icon = "",
+        callback = function() {
+          utils::browseURL(
+            "https://github.com/rstats-db/odbc/blob/master/README.md"
+          )
+        }
+      )
     )
-  ))
+  )
 
   actions
 }

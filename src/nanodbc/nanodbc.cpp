@@ -45,6 +45,9 @@
 #define NANODBC_USE_NATIVE_CONVERT
 #else
 #include <codecvt>
+// wstring_convert is declared in <locale>, which libc++ 23 no longer
+// includes transitively via <codecvt>
+#include <locale>
 #endif
 #endif
 
@@ -368,7 +371,11 @@ inline void convert(const std::string& in, wide_string_type& out)
     auto size_needed =
         MultiByteToWideChar(CP_UTF8, 0, &in[0], static_cast<int>(in.size()), nullptr, 0);
     out.resize(size_needed);
-    MultiByteToWideChar(CP_UTF8, 0, &in[0], static_cast<int>(in.size()), &out[0], size_needed);
+    // package:odbc — out is std::u16string (char16_t*); cast to wchar_t* since
+    // MinGW treats char16_t and wchar_t as distinct 16-bit types.
+    MultiByteToWideChar(
+        CP_UTF8, 0, &in[0], static_cast<int>(in.size()),
+        reinterpret_cast<wchar_t*>(&out[0]), size_needed);
 #else
 # pragma GCC diagnostic push
 # pragma GCC diagnostic ignored "-Wdeprecated-declarations"
@@ -655,24 +662,33 @@ struct sql_ctype<double>
     static const SQLSMALLINT value = SQL_C_DOUBLE;
 };
 
+// package:odbc — mirror upstream nanodbc: specialize sql_ctype on the concrete
+// std::string / wide_string_type character types. This is flag-independent: the
+// four types are always distinct, so it compiles both with and without
+// NANODBC_USE_UNICODE and also covers the narrow `char` bind/instantiation paths
+// that string_type alone would leave unspecialized in the unicode build.
 template <>
-struct sql_ctype<nanodbc::string_type::value_type>
+struct sql_ctype<nanodbc::wide_string_type::value_type>
 {
-#ifdef NANODBC_USE_UNICODE
     static const SQLSMALLINT value = SQL_C_WCHAR;
-#else
-    static const SQLSMALLINT value = SQL_C_CHAR;
-#endif
 };
 
 template <>
-struct sql_ctype<nanodbc::string_type>
+struct sql_ctype<nanodbc::wide_string_type>
 {
-#ifdef NANODBC_USE_UNICODE
     static const SQLSMALLINT value = SQL_C_WCHAR;
-#else
+};
+
+template <>
+struct sql_ctype<std::string::value_type>
+{
     static const SQLSMALLINT value = SQL_C_CHAR;
-#endif
+};
+
+template <>
+struct sql_ctype<std::string>
+{
+    static const SQLSMALLINT value = SQL_C_CHAR;
 };
 
 template <>
@@ -932,7 +948,7 @@ public:
         }
     }
 
-    connection_impl(string const& connection_string, std::list<attribute> attributes)
+    connection_impl(string_type const& connection_string, std::list<attribute> attributes)
         : env_(nullptr)
         , dbc_(nullptr)
         , connected_(false)
@@ -1116,7 +1132,7 @@ public:
     }
 
     RETCODE
-    connect(string const& connection_string, long timeout, void* event_handle = nullptr)
+    connect(string_type const& connection_string, long timeout, void* event_handle = nullptr)
     {
         std::list<attribute> attributes;
         // Avoid to set the timeout to 0 (no timeout).
@@ -3749,8 +3765,16 @@ private:
                 break;
             case SQL_CHAR:
             case SQL_VARCHAR:
+                // package:odbc — with NANODBC_USE_UNICODE fetch narrow CHAR/VARCHAR
+                // through the Unicode (W) API so the driver transcodes to UTF-16;
+                // without the flag keep upstream behavior (SQL_C_CHAR).
+#ifdef NANODBC_USE_UNICODE
+                col.ctype_ = SQL_C_WCHAR;
+                col.clen_ = NBYTES(col.sqlsize_, SQLWCHAR);
+#else
                 col.ctype_ = SQL_C_CHAR;
                 col.clen_ = NBYTES(col.sqlsize_, SQLCHAR);
+#endif
                 if (col.sqlsize_ == 0)
                 {
                     col.clen_ = 0;
@@ -3772,7 +3796,13 @@ private:
                 col.clen_ = sizeof(timestampoffset);
                 break;
             case SQL_LONGVARCHAR:
+                // package:odbc — see SQL_VARCHAR; long narrow text is fetched via the
+                // W API only when NANODBC_USE_UNICODE is set, else upstream SQL_C_CHAR.
+#ifdef NANODBC_USE_UNICODE
+                col.ctype_ = SQL_C_WCHAR;
+#else
                 col.ctype_ = SQL_C_CHAR;
+#endif
                 col.blob_ = true;
                 col.clen_ = 0;
                 break;
@@ -4273,7 +4303,9 @@ inline void result::result_impl::get_ref_impl<std::vector<std::uint8_t>>(
                     buffer,          // TargetValuePtr
                     buffer_size,     // BufferLength
                     &ValueLenOrInd); // StrLen_or_IndPtr
-                if (ValueLenOrInd > 0)
+                if (ValueLenOrInd == SQL_NO_TOTAL)
+                    out.insert(std::end(out), buffer, buffer + buffer_size);
+                else if (ValueLenOrInd > 0)
                 {
                     auto const buffer_size_filled =
                         std::min<std::size_t>(ValueLenOrInd, buffer_size);
@@ -5578,6 +5610,171 @@ string_type catalog::table_privileges::is_grantable() const
     return result_.get<string_type>(6, string_type());
 }
 
+catalog::procedures::procedures(result& find_result)
+    : result_(find_result)
+{
+}
+
+bool catalog::procedures::next()
+{
+    return result_.next();
+}
+
+string_type catalog::procedures::procedure_catalog() const
+{
+    // PROCEDURE_CAT may be NULL
+    return result_.get<string_type>(0, string_type());
+}
+
+string_type catalog::procedures::procedure_schema() const
+{
+    // PROCEDURE_SCHEM may be NULL
+    return result_.get<string_type>(1, string_type());
+}
+
+string_type catalog::procedures::procedure_name() const
+{
+    // PROCEDURE_NAME is never NULL
+    return result_.get<string_type>(2);
+}
+
+string_type catalog::procedures::procedure_remarks() const
+{
+    // Column indicies 3, 4, 5 and "reserved for future use".
+    // REMARKS column may be NULL
+    return result_.get<string_type>(6, string_type());
+}
+
+short catalog::procedures::procedure_type() const
+{
+    // PROCEDURE_TYPE may be NULL
+    return result_.get<short>(7, SQL_PT_UNKNOWN);
+}
+
+catalog::procedure_columns::procedure_columns(result& find_result)
+    : result_(find_result)
+{
+}
+
+bool catalog::procedure_columns::next()
+{
+    return result_.next();
+}
+
+string_type catalog::procedure_columns::procedure_catalog() const
+{
+    // PROCEDURE_CAT might be NULL
+    return result_.get<string_type>(0, string_type());
+}
+
+string_type catalog::procedure_columns::procedure_schema() const
+{
+    // PROCEDURE_SCHEM might be NULL
+    return result_.get<string_type>(1, string_type());
+}
+
+string_type catalog::procedure_columns::procedure_name() const
+{
+    // PROCEDURE_NAME is never NULL
+    return result_.get<string_type>(2);
+}
+
+string_type catalog::procedure_columns::column_name() const
+{
+    // COLUMN_NAME is never NULL
+    return result_.get<string_type>(3);
+}
+
+short catalog::procedure_columns::column_type() const
+{
+    // COLUMN_TYPE (parameter direction) is never NULL
+    return result_.get<short>(4);
+}
+
+short catalog::procedure_columns::data_type() const
+{
+    // NULL for SQL Server table-valued function return values
+    return result_.get<short>(5, SQL_UNKNOWN_TYPE);
+}
+
+string_type catalog::procedure_columns::type_name() const
+{
+    // TYPE_NAME is never NULL
+    return result_.get<string_type>(6);
+}
+
+long catalog::procedure_columns::column_size() const
+{
+    // COLUMN_SIZE might be NULL
+    return result_.get<long>(7, 0);
+}
+
+long catalog::procedure_columns::buffer_length() const
+{
+    // BUFFER_LENGTH
+    return result_.get<long>(8);
+}
+
+short catalog::procedure_columns::decimal_digits() const
+{
+    // DECIMAL_DIGITS might be NULL
+    return result_.get<short>(9, 0);
+}
+
+short catalog::procedure_columns::numeric_precision_radix() const
+{
+    // NUM_PREC_RADIX might be NULL
+    return result_.get<short>(10, 0);
+}
+
+short catalog::procedure_columns::nullable() const
+{
+    // NULLABLE is never NULL
+    return result_.get<short>(11);
+}
+
+string_type catalog::procedure_columns::remarks() const
+{
+    // REMARKS might be NULL
+    return result_.get<string_type>(12, string_type());
+}
+
+string_type catalog::procedure_columns::column_default() const
+{
+    // COLUMN_DEF might be NULL, if no default value is specified
+    return result_.get<string_type>(13, string_type());
+}
+
+short catalog::procedure_columns::sql_data_type() const
+{
+    // SQL_DATA_TYPE is never NULL
+    return result_.get<short>(14);
+}
+
+short catalog::procedure_columns::sql_datetime_subtype() const
+{
+    // SQL_DATETIME_SUB might be NULL
+    return result_.get<short>(15, 0);
+}
+
+long catalog::procedure_columns::char_octet_length() const
+{
+    // CHAR_OCTET_LENGTH might be NULL
+    return result_.get<long>(16, 0);
+}
+
+long catalog::procedure_columns::ordinal_position() const
+{
+    // ORDINAL_POSITION is never NULL
+    return result_.get<long>(17);
+}
+
+string_type catalog::procedure_columns::is_nullable() const
+{
+    // IS_NULLABLE might be NULL.
+    return result_.get<string_type>(18, string_type());
+}
+
 catalog::primary_keys::primary_keys(result& find_result)
     : result_(find_result)
 {
@@ -5810,6 +6007,64 @@ catalog::table_privileges catalog::find_table_privileges(
 
     result find_result(stmt, 1);
     return catalog::table_privileges(find_result);
+}
+
+catalog::procedures catalog::find_procedures(
+    const string_type& procedure,
+    const string_type& schema,
+    const string_type& catalog)
+{
+    // Passing a null pointer to a search pattern argument does not
+    // constrain the search for that argument; that is, a null pointer and
+    // the search pattern % (any characters) are equivalent.
+    // However, a zero-length search pattern - that is, a valid pointer to
+    // a string of length zero - matches only the empty string ("").
+    // See https://msdn.microsoft.com/en-us/library/ms710171.aspx
+
+    statement stmt(conn_);
+    RETCODE rc;
+    NANODBC_CALL_RC(
+        NANODBC_FUNC(SQLProcedures),
+        rc,
+        stmt.native_statement_handle(),
+        (NANODBC_SQLCHAR*)(catalog.empty() ? nullptr : catalog.c_str()),
+        (catalog.empty() ? 0 : SQL_NTS),
+        (NANODBC_SQLCHAR*)(schema.empty() ? nullptr : schema.c_str()),
+        (schema.empty() ? 0 : SQL_NTS),
+        (NANODBC_SQLCHAR*)(procedure.empty() ? nullptr : procedure.c_str()),
+        (procedure.empty() ? 0 : SQL_NTS));
+    if (!success(rc))
+        NANODBC_THROW_DATABASE_ERROR(stmt.native_statement_handle(), SQL_HANDLE_STMT);
+
+    result find_result(stmt, 1);
+    return catalog::procedures(find_result);
+}
+
+catalog::procedure_columns catalog::find_procedure_columns(
+    const string_type& column,
+    const string_type& procedure,
+    const string_type& schema,
+    const string_type& catalog)
+{
+    statement stmt(conn_);
+    RETCODE rc;
+    NANODBC_CALL_RC(
+        NANODBC_FUNC(SQLProcedureColumns),
+        rc,
+        stmt.native_statement_handle(),
+        (NANODBC_SQLCHAR*)(catalog.empty() ? nullptr : catalog.c_str()),
+        (catalog.empty() ? 0 : SQL_NTS),
+        (NANODBC_SQLCHAR*)(schema.empty() ? nullptr : schema.c_str()),
+        (schema.empty() ? 0 : SQL_NTS),
+        (NANODBC_SQLCHAR*)(procedure.empty() ? nullptr : procedure.c_str()),
+        (procedure.empty() ? 0 : SQL_NTS),
+        (NANODBC_SQLCHAR*)(column.empty() ? nullptr : column.c_str()),
+        (column.empty() ? 0 : SQL_NTS));
+    if (!success(rc))
+        NANODBC_THROW_DATABASE_ERROR(stmt.native_statement_handle(), SQL_HANDLE_STMT);
+
+    result find_result(stmt, 1);
+    return catalog::procedure_columns(find_result);
 }
 
 catalog::columns catalog::find_columns(
@@ -6100,7 +6355,7 @@ bool result::is_bound(short column) const
     return impl_->is_bound(column);
 }
 
-bool result::is_bound(const string& column_name) const
+bool result::is_bound(const string_type& column_name) const
 {
     return impl_->is_bound(column_name);
 }

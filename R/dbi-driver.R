@@ -20,12 +20,10 @@ setClass("OdbcDriver", contains = "DBIDriver")
 #' @rdname OdbcDriver
 #' @inheritParams methods::show
 #' @export
-setMethod("show", "OdbcDriver",
-  function(object) {
-    cat("<OdbcDriver>\n")
-    # TODO: Print more details
-  }
-)
+setMethod("show", "OdbcDriver", function(object) {
+  cat("<OdbcDriver>\n")
+  # TODO: Print more details
+})
 
 #' Connect to a database via an ODBC driver
 #'
@@ -49,14 +47,11 @@ setMethod("show", "OdbcDriver",
 #'   takes precedence.
 #' @param timezone_out The time zone returned to R. If you want to display
 #'   datetime values in the local timezone, set to [Sys.timezone()].
-#' @param encoding The text encoding used on the Database. If the database is
-#'   not using UTF-8 you will need to set the encoding to get accurate
-#'   re-encoding. See [iconvlist()] for a complete list of available encodings
-#'   on your system. Note strings are always returned `UTF-8` encoded.
-#' @param name_encoding The text encoding for column names used on the
-#'   Database.  May be different than the `encoding` argument.  Defaults to
-#'   empty string which is equivalent to returning the column names without
-#'   performing any conversion.
+#' @param encoding This argument is deprecated and ignored. All character
+#'   data is always exchanged with the database as UTF-8, so no re-encoding
+#'   is necessary. Strings are always returned `UTF-8` encoded.
+#' @param name_encoding This argument is deprecated and ignored. Column names
+#' are always returned `UTF-8` encoded.
 #' @param driver The ODBC driver name or a path to a driver. For currently
 #'   available options, see the `name` column of [odbcListDrivers()] output.
 #' @param server The server hostname. Some drivers use `Servername` as the name
@@ -163,31 +158,32 @@ setMethod("show", "OdbcDriver",
 #'
 #' @import rlang
 #' @export
-setMethod("dbConnect", "OdbcDriver",
+setMethod(
+  "dbConnect",
+  "OdbcDriver",
   function(
-      drv,
-      dsn = NULL,
-      ...,
-      timezone = "UTC",
-      timezone_out = "UTC",
-      encoding = "",
-      name_encoding = "",
-      bigint = c("integer64", "integer", "numeric", "character"),
-      timeout = 10,
-      driver = NULL,
-      server = NULL,
-      database = NULL,
-      uid = NULL,
-      pwd = NULL,
-      dbms.name = NULL,
-      attributes = NULL,
-      interruptible = getOption("odbc.interruptible", interactive()),
-      .connection_string = NULL) {
+    drv,
+    dsn = NULL,
+    ...,
+    timezone = "UTC",
+    timezone_out = "UTC",
+    encoding = "",
+    name_encoding = "",
+    bigint = c("integer64", "integer", "numeric", "character"),
+    timeout = 10,
+    driver = NULL,
+    server = NULL,
+    database = NULL,
+    uid = NULL,
+    pwd = NULL,
+    dbms.name = NULL,
+    attributes = NULL,
+    interruptible = getOption("odbc.interruptible", interactive()),
+    .connection_string = NULL
+  ) {
     check_string(dsn, allow_null = TRUE)
     check_string(timezone)
     check_string(timezone_out)
-    check_string(encoding)
-    check_string(name_encoding)
     arg_match(bigint)
     check_number_decimal(timeout, allow_na = TRUE)
     check_string(driver, allow_null = TRUE)
@@ -199,7 +195,7 @@ setMethod("dbConnect", "OdbcDriver",
     check_bool(interruptible)
 
     if (!is_windows() && length(locate_install_unixodbc()) == 0) {
-      error_install_unixodbc(call = caller_env())
+      error_install_unixodbc(call = quote(dbConnect()))
     }
 
     con <- OdbcConnection(
@@ -207,8 +203,6 @@ setMethod("dbConnect", "OdbcDriver",
       ...,
       timezone = timezone,
       timezone_out = timezone_out,
-      encoding = encoding,
-      name_encoding = name_encoding,
       bigint = bigint,
       timeout = timeout,
       driver = driver,
@@ -225,21 +219,31 @@ setMethod("dbConnect", "OdbcDriver",
     # perform the connection notification at the top level, to ensure that it's had
     # a chance to get its external pointer connected, and so we can capture the
     # expression that created it
-    if (!is.null(getOption("connectionObserver"))) { # nocov start
+    if (!is.null(getOption("connectionObserver"))) {
+      # nocov start
       addTaskCallback(function(expr, ...) {
         tryCatch(
           {
-            if (rlang::is_call(x = expr, name = c("<-", "=")) &&
-              "dbConnect" %in% as.character(expr[[3]][[1]])) {
+            if (
+              rlang::is_call(x = expr, name = c("<-", "=")) &&
+                "dbConnect" %in% as.character(expr[[3]][[1]])
+            ) {
               # notify if this is an assignment we can replay
-              on_connection_opened(eval(expr[[2]]), paste(
-                c("library(DBI)", deparse(expr)),
-                collapse = "\n"
-              ))
+              on_connection_opened(
+                eval(expr[[2]]),
+                paste(
+                  c("library(DBI)", deparse(expr)),
+                  collapse = "\n"
+                )
+              )
             }
           },
           error = function(e) {
-            warning("Could not notify connection observer. ", e$message, call. = FALSE)
+            warning(
+              "Could not notify connection observer. ",
+              e$message,
+              call. = FALSE
+            )
           }
         )
 
@@ -257,22 +261,18 @@ setMethod("dbConnect", "OdbcDriver",
 #' or [DBI::DBIConnection-class]
 #' @inheritParams DBI::dbDataType
 #' @export
-setMethod("dbDataType", "OdbcDriver",
-  function(dbObj, obj, ...) {
-    odbcDataType(dbObj, obj, ...)
-  }
-)
+setMethod("dbDataType", "OdbcDriver", function(dbObj, obj, ...) {
+  odbcDataType(dbObj, obj, ...)
+})
 
 #' @rdname OdbcDriver
 #' @param dbObj A object inheriting from [DBI::DBIDriver-class]
 #' or [DBI::DBIConnection-class]
 #' @inheritParams DBI::dbDataType
 #' @export
-setMethod("dbDataType", c("OdbcDriver", "list"),
-  function(dbObj, obj, ...) {
-    odbcDataType(dbObj, obj, ...)
-  }
-)
+setMethod("dbDataType", c("OdbcDriver", "list"), function(dbObj, obj, ...) {
+  odbcDataType(dbObj, obj, ...)
+})
 
 odbc_data_type_df <- function(dbObj, obj, ...) {
   res <- character(NCOL(obj))
@@ -281,7 +281,11 @@ odbc_data_type_df <- function(dbObj, obj, ...) {
     withCallingHandlers(
       res[[i]] <- odbcDataType(con = dbObj, obj[[i]]),
       error = function(err) {
-        cli::cli_abort("Can't determine type for column {nms[[i]]}.", parent = err, call = quote(odbcDataType()))
+        cli::cli_abort(
+          "Can't determine type for column {nms[[i]]}.",
+          parent = err,
+          call = quote(odbcDataType())
+        )
       }
     )
   }
@@ -301,19 +305,15 @@ setMethod("dbDataType", c("OdbcDriver", "data.frame"), odbc_data_type_df)
 #' or [DBI::DBIConnection-class]
 #' @inheritParams DBI::dbIsValid
 #' @export
-setMethod("dbIsValid", "OdbcDriver",
-  function(dbObj, ...) {
-    TRUE
-  }
-)
+setMethod("dbIsValid", "OdbcDriver", function(dbObj, ...) {
+  TRUE
+})
 
 #' @rdname OdbcDriver
 #' @param dbObj A object inheriting from [DBI::DBIDriver-class]
 #' or [DBI::DBIConnection-class]
 #' @inheritParams DBI::dbGetInfo
 #' @export
-setMethod("dbGetInfo", "OdbcDriver",
-  function(dbObj, ...) {
-    list(max.connections = NULL, driver.version = NULL, client.version = NULL)
-  }
-)
+setMethod("dbGetInfo", "OdbcDriver", function(dbObj, ...) {
+  list(max.connections = NULL, driver.version = NULL, client.version = NULL)
+})
