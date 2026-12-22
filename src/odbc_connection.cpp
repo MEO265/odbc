@@ -2,7 +2,31 @@
 #include "odbc_result.h"
 #include "utils.h"
 
+#ifndef SQL_COPT_SS_TRANSLATE
+#define SQL_COPT_SS_TRANSLATE 1220
+#endif
+#ifndef SQL_XL_OFF
+#define SQL_XL_OFF 0L
+#endif
+
 namespace odbc {
+
+namespace {
+
+bool is_msodbcsql(const nanodbc::connection& conn) {
+  try {
+    auto driver = utils::from_nanodbc_string(
+        conn.get_info<nanodbc::string_type>(SQL_DRIVER_NAME));
+    return driver.find("msodbcsql") != std::string::npos &&
+        utils::from_nanodbc_string(
+            conn.get_info<nanodbc::string_type>(SQL_DBMS_NAME)) ==
+            "Microsoft SQL Server";
+  } catch (const nanodbc::database_error&) {
+    return false;
+  }
+}
+
+} // namespace
 
 void odbc_connection::cancel_current_result() {
   if (current_result_ == nullptr) {
@@ -63,6 +87,7 @@ odbc_connection::odbc_connection(
         timeout, r_attributes, attributes, buffer_context );
     c_ = std::make_shared<nanodbc::connection>(
         utils::to_nanodbc_string(connection_string), attributes);
+    msodbcsql_ = is_msodbcsql(*c_);
   } catch (const nanodbc::database_error& e) {
     utils::raise_error(odbc_error(e, ""));
   }
@@ -107,26 +132,21 @@ bool odbc_connection::supports_transactions() const {
 }
 
 bool odbc_connection::get_data_any_order() const {
-  try {
-    /* In a perfect world, we would use SQL_GETDATA_EXTENSIONS to
-     * determine this.  However, some drivers incorrectly report these
-     * extensions - for example FreeTDS supports out-of-order retrieval
-     * via SQLGetData, but reports otherwise.  Therefore, at this time we
-     * use empirical findings - we know this to be the case for the Microsoft
-     * driver for SQL Server.
-     */
-    std::string dbms =
-        utils::from_nanodbc_string(c_->get_info<nanodbc::string_type>(SQL_DBMS_NAME));
-    std::string driver =
-        utils::from_nanodbc_string(c_->get_info<nanodbc::string_type>(SQL_DRIVER_NAME));
-    if (dbms == "Microsoft SQL Server" &&
-		    driver.find("msodbcsql") != std::string::npos) {
-      return false;
-    }
-    return true;
-  } catch (const nanodbc::database_error& e) {
-    return true;
-  }
+  // Some drivers (e.g. FreeTDS) incorrectly report SQL_GETDATA_EXTENSIONS.
+  // The Microsoft driver requires SQLGetData calls in column order.
+  return !msodbcsql_;
+}
+
+bool odbc_connection::needs_unicode_parameters() const {
+  if (!msodbcsql_)
+    return false;
+
+  // Query the effective AutoTranslate setting, including DSN defaults.
+  SQLUINTEGER translate = 0;
+  auto rc = SQLGetConnectAttr(
+      c_->native_dbc_handle(), SQL_COPT_SS_TRANSLATE,
+      &translate, sizeof(translate), nullptr);
+  return SQL_SUCCEEDED(rc) && translate == SQL_XL_OFF;
 }
 
 cctz::time_zone odbc_connection::timezone() const { return timezone_; }

@@ -39,6 +39,7 @@ public:
   bool is_current_result(odbc_result* result) const;
   bool supports_transactions() const;
   bool get_data_any_order() const;
+  bool needs_unicode_parameters() const;
 
   void cancel_current_result();
   void set_current_result(odbc_result* r);
@@ -58,5 +59,6 @@ private:
   std::string timezone_out_str_;
   bigint_map_t bigint_mapping_;
   bool interruptible_execution_;
+  bool msodbcsql_ = false;
 };
 } // namespace odbc
